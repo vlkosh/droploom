@@ -11,15 +11,17 @@ export const SERVER_INSTRUCTIONS = [
   '',
   'Когда какой инструмент вызывать:',
   '- пользователь просит опубликовать страницу, отчёт, дашборд или лендинг по ссылке — publish_artifact; в ответе верни пользователю поле url;',
+  '- пользователь просит загрузить или обновить главную страницу самого droploom (корень PUBLIC_BASE_URL) — publish_home; в ответе тоже верни url;',
   '- нужно понять, что уже опубликовано, или найти slug — list_artifacts;',
   '- нужно снять публикацию — delete_artifact.',
   '',
   'Правила:',
   '- slug — только строчные латинские буквы, цифры и дефис, 2–64 символа (например, "sales-report-2026"); повторная публикация с тем же slug полностью заменяет предыдущую версию;',
   '- передавай либо html целиком (одиночная страница), либо files — карту относительных путей { "index.html": "...", "app.js": "...", "styles/main.css": "..." }, где index.html обязателен;',
+  '- publish_home работает так же, как publish_artifact, но без slug: страница всегда открывается в корне PUBLIC_BASE_URL и целиком заменяет предыдущую главную; её файлы доступны по /<путь> (например, /assets/logo.png), а в list_artifacts она не появляется;',
   '- внешние ресурсы (CDN-скрипты, шрифты, картинки по URL) работают: жёсткого CSP и sandbox-iframe нет; рекламный сниппет сервер подмешивает сам перед </body>, вставлять его в html не нужно;',
   '- лимит — MAX_HTML_BYTES (по умолчанию 5 МБ) на артефакт; через MCP передаются только текстовые файлы (html, css, js, json, svg, txt), бинарные (картинки, шрифты и т.п.) загружаются в HTTP API через multipart/form-data;',
-  '- главная страница сервиса отдаётся в корне PUBLIC_BASE_URL, её файлы — по /<путь> (например, /assets/logo.png); публикуется запросом POST /api/home (JSON или multipart), в MCP-инструменты не входит; список артефактов доступен без токена: GET /api/artifacts;',
+  '- список артефактов доступен без токена: GET /api/artifacts;',
   '- опубликованная страница доступна без авторизации по полю url из ответа.',
 ].join('\n');
 
@@ -32,6 +34,7 @@ export type ApiResult = {
 /** Транспорт-независимый доступ к операциям droploom: HTTP-вызовы в stdio-адаптере или прямые вызовы в /mcp. */
 export type DroploomApi = {
   readonly publish: (body: Record<string, unknown>) => Promise<ApiResult>;
+  readonly home: (body: Record<string, unknown>) => Promise<ApiResult>;
   readonly list: () => Promise<ApiResult>;
   readonly remove: (slug: string) => Promise<ApiResult>;
 };
@@ -57,6 +60,31 @@ const slugSchema = z
   .regex(SLUG_PATTERN, `slug must match ${SLUG_EXAMPLE}`)
   .describe('URL-идентификатор артефакта, например "my-report"');
 
+/** Поля содержимого страницы: общие для publish_artifact и publish_home. */
+const pageSchema = {
+  html: z
+    .string()
+    .optional()
+    .describe('Полный HTML-документ. Используется как index.html, если в files его нет.'),
+  files: z
+    .record(z.string(), z.string())
+    .optional()
+    .describe('Файлы страницы: { "index.html": "...", "app.js": "...", "assets/logo.svg": "..." }'),
+  title: z
+    .string()
+    .optional()
+    .describe('Заголовок страницы. Вставляется в index.html, если в нём нет <title>.'),
+};
+
+/** Собирает тело запроса к API, отбрасывая незаданные поля (их не должно быть в JSON). */
+const pageBody = (args: { html?: string; files?: Record<string, string>; title?: string }): Record<string, unknown> => {
+  const body: Record<string, unknown> = {};
+  if (args.html !== undefined) body.html = args.html;
+  if (args.files !== undefined) body.files = args.files;
+  if (args.title !== undefined) body.title = args.title;
+  return body;
+};
+
 export const registerDroploomTools = (server: McpServer, api: DroploomApi): void => {
   server.registerTool(
     'publish_artifact',
@@ -67,28 +95,25 @@ export const registerDroploomTools = (server: McpServer, api: DroploomApi): void
         'Передайте либо html целиком, либо files (карта относительных путей, обязателен index.html).',
       inputSchema: {
         slug: slugSchema,
-        html: z
-          .string()
-          .optional()
-          .describe('Полный HTML-документ. Используется как index.html, если в files его нет.'),
-        files: z
-          .record(z.string(), z.string())
-          .optional()
-          .describe('Файлы артефакта: { "index.html": "...", "app.js": "..." }'),
-        title: z
-          .string()
-          .optional()
-          .describe('Заголовок страницы. Вставляется в index.html, если в нём нет <title>.'),
+        ...pageSchema,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    async (args) => {
-      const body: Record<string, unknown> = { slug: args.slug };
-      if (args.html !== undefined) body.html = args.html;
-      if (args.files !== undefined) body.files = args.files;
-      if (args.title !== undefined) body.title = args.title;
-      return toCallResult(() => api.publish(body));
+    async (args) => toCallResult(() => api.publish({ slug: args.slug, ...pageBody(args) })),
+  );
+
+  server.registerTool(
+    'publish_home',
+    {
+      title: 'Publish main page',
+      description:
+        'Загружает или заменяет главную страницу droploom, которая открывается в корне PUBLIC_BASE_URL. ' +
+        'Передайте либо html целиком, либо files (карта относительных путей, обязателен index.html). ' +
+        'slug не нужен: страница всегда одна и доступна по корню.',
+      inputSchema: pageSchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
+    async (args) => toCallResult(() => api.home(pageBody(args))),
   );
 
   server.registerTool(

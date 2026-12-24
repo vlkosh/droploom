@@ -22,7 +22,7 @@
 | Отдача статики | `src/static.ts` | MIME-таблица (26 типов), `Cache-Control` 60 с для HTML и 86400 с для статики, `index.html` для каталогов, защита от path traversal (включая URL-encoded), любая ошибка резолва — 404. Файлы главной страницы отдаются в корне `PUBLIC_BASE_URL` (приоритет у артефактов `/:slug/`) |
 | Реклама | `src/html.ts`, `src/artifacts.ts` | Сниппет из `AD_SNIPPET_PATH` подмешивается перед последним `</body>` (или в конец документа, если тега нет); читается на каждый запрос, поэтому меняется без рестарта; пустой/отсутствующий файл — инъекции нет; `Content-Length` пересчитывается по итоговому UTF-8 буферу; `title` добавляется в `<head>`, если `<title>` в документе нет |
 | Файловые операции | `src/fs-utils.ts` | Атомарная запись (tmp + `rename`), обход директории со статистикой, `null` вместо ENOENT |
-| MCP | `mcp/index.ts` | stdio-адаптер на `@modelcontextprotocol/sdk`: `publish_artifact`, `list_artifacts`, `delete_artifact`; проксирует в `PUBLIC_BASE_URL/api/*` с Bearer-токеном |
+| MCP | `mcp/index.ts` | stdio-адаптер на `@modelcontextprotocol/sdk`: `publish_artifact`, `publish_home`, `list_artifacts`, `delete_artifact`; проксирует в `PUBLIC_BASE_URL/api/*` с Bearer-токеном |
 | Docker | `Dockerfile`, `docker-compose.yml` | Multi-stage (deps → prod-deps → build → `node:22-alpine`), запуск от `node`, `healthcheck` на `/health`, `restart: unless-stopped`, `./data:/data`, закомментированный вариант подключения к сети NPM |
 | Документация | `README.md`, `.env.example` | Этот файл + пример всех переменных окружения |
 
@@ -118,7 +118,7 @@ JSON-тело принимает только строки, поэтому ка�
 
 - Transport: MCP Streamable HTTP (`@modelcontextprotocol/sdk`), режим **stateless** — сессий и SSE-потока нет, ответ всегда `application/json`; на `GET`/`DELETE` `/mcp` отвечает `405` с заголовком `Allow: POST`.
 - Авторизация: тот же `Authorization: Bearer <PUBLISH_TOKEN>`, без токена — `401`.
-- Инструменты те же, что и у stdio-адаптера (`publish_artifact`, `list_artifacts`, `delete_artifact`), но вызовы идут в процесс сервера напрямую, без HTTP-круга до `/api/*`.
+- Инструменты те же, что и у stdio-адаптера (`publish_artifact`, `publish_home`, `list_artifacts`, `delete_artifact`), но вызовы идут в процесс сервера напрямую, без HTTP-круга до `/api/*`. `publish_home` вызывает `publishHomeFromBody` — то же самое, что делает `POST /api/home` для JSON-тела.
 - Запрос должен принимать JSON: `Accept: application/json, text/event-stream`.
 
 Пример ручной проверки:
@@ -392,6 +392,7 @@ curl -I "$PUBLIC_BASE_URL/assets/logo.png"
 `mcp/index.ts` — компактный stdio-сервер, который проксирует вызовы в `PUBLIC_BASE_URL/api/*` с `PUBLISH_TOKEN`. Регистрация инструментов и `instructions` общие с `/mcp` (`src/mcp-tools.ts`). Инструменты:
 
 - `publish_artifact(slug, html?, files?, title?)`
+- `publish_home(html?, files?, title?)`
 - `list_artifacts()`
 - `delete_artifact(slug)`
 
@@ -404,15 +405,17 @@ droploom публикует статические HTML-артефакты и о
 
 Когда какой инструмент вызывать:
 - пользователь просит опубликовать страницу, отчёт, дашборд или лендинг по ссылке — publish_artifact; в ответе верни пользователю поле url;
+- пользователь просит загрузить или обновить главную страницу самого droploom (корень PUBLIC_BASE_URL) — publish_home; в ответе тоже верни url;
 - нужно понять, что уже опубликовано, или найти slug — list_artifacts;
 - нужно снять публикацию — delete_artifact.
 
 Правила:
 - slug — только строчные латинские буквы, цифры и дефис, 2–64 символа (например, "sales-report-2026"); повторная публикация с тем же slug полностью заменяет предыдущую версию;
 - передавай либо html целиком (одиночная страница), либо files — карту относительных путей { "index.html": "...", "app.js": "...", "styles/main.css": "..." }, где index.html обязателен;
+- publish_home работает так же, как publish_artifact, но без slug: страница всегда открывается в корне PUBLIC_BASE_URL и целиком заменяет предыдущую главную; её файлы доступны по /<путь> (например, /assets/logo.png), а в list_artifacts она не появляется;
 - внешние ресурсы (CDN-скрипты, шрифты, картинки по URL) работают: жёсткого CSP и sandbox-iframe нет; рекламный сниппет сервер подмешивает сам перед </body>, вставлять его в html не нужно;
 - лимит — MAX_HTML_BYTES (по умолчанию 5 МБ) на артефакт; через MCP передаются только текстовые файлы (html, css, js, json, svg, txt), бинарные (картинки, шрифты и т.п.) загружаются в HTTP API через multipart/form-data;
-- главная страница сервиса отдаётся в корне PUBLIC_BASE_URL, её файлы — по /<путь> (например, /assets/logo.png); публикуется запросом POST /api/home (JSON или multipart), в MCP-инструменты не входит; список артефактов доступен без токена: GET /api/artifacts;
+- список артефактов доступен без токена: GET /api/artifacts;
 - опубликованная страница доступна без авторизации по полю url из ответа.
 ```
 
@@ -421,10 +424,11 @@ droploom публикует статические HTML-артефакты и о
 | Инструмент | title | Описание | Аннотации |
 | --- | --- | --- | --- |
 | `publish_artifact` | Publish HTML artifact | Публикует или обновляет статический HTML-артефакт на droploom и возвращает публичный URL. Передайте либо `html` целиком, либо `files` (карта относительных путей, обязателен `index.html`). | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` |
+| `publish_home` | Publish main page | Загружает или заменяет главную страницу droploom, которая открывается в корне PUBLIC_BASE_URL. Передайте либо `html` целиком, либо `files` (карта относительных путей, обязателен `index.html`). `slug` не нужен: страница всегда одна и доступна по корню. | `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true` |
 | `list_artifacts` | List artifacts | Возвращает опубликованные артефакты: slug, публичный URL, дату изменения, размер и число файлов. | `readOnlyHint: true` |
 | `delete_artifact` | Delete artifact | Удаляет опубликованный артефакт по slug. | `destructiveHint: true` |
 
-`serverInfo`: `{ "name": "droploom", "version": "1.0.0" }`. Параметры схемы: `slug` — regex `/^[a-z0-9-]{2,64}$/`, `html` и `files` — опциональные строки/карта строк, `title` — опциональная строка (вставляется в `index.html`, если в нём нет `<title>`).
+`serverInfo`: `{ "name": "droploom", "version": "1.0.0" }`. Параметры схемы: `slug` — regex `/^[a-z0-9-]{2,64}$/` (только у `publish_artifact`/`delete_artifact`), `html` и `files` — опциональные строки/карта строк, `title` — опциональная строка (вставляется в `index.html`, если в нём нет `<title>`). У `publish_home` нет `slug` — остальные поля те же, что у `publish_artifact`.
 
 Перед запуском адаптера соберите проект: `pnpm install && pnpm build` (в Docker-образе `dist/mcp/index.js` уже готов).
 

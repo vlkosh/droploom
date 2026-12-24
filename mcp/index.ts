@@ -44,6 +44,7 @@ const callApi = async (
 
 const createHttpApi = (config: McpConfig): DroploomApi => ({
   publish: (body) => callApi(config, 'POST', '/api/publish', body),
+  home: (body) => callApi(config, 'POST', '/api/home', body),
   list: () => callApi(config, 'GET', '/api/artifacts'),
   remove: (slug) => callApi(config, 'DELETE', `/api/artifacts/${encodeURIComponent(slug)}`),
 });

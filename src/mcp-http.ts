@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { deleteArtifactBySlug, listArtifactsPayload, publishFromBody } from './api.js';
+import { deleteArtifactBySlug, listArtifactsPayload, publishFromBody, publishHomeFromBody } from './api.js';
 import type { ServerConfig } from './config.js';
 import { isAppError } from './errors.js';
 import {
@@ -28,6 +28,7 @@ const toApiResult = async (call: () => Promise<unknown>): Promise<ApiResult> => 
 /** Прямой доступ к операциям droploom в обход HTTP — используется эндпоинтом /mcp. */
 export const createDirectApi = (config: ServerConfig): DroploomApi => ({
   publish: (body) => toApiResult(() => publishFromBody(config, body)),
+  home: (body) => toApiResult(() => publishHomeFromBody(config, body)),
   list: () => toApiResult(() => listArtifactsPayload(config)),
   remove: (slug) => toApiResult(() => deleteArtifactBySlug(config, slug)),
 });
