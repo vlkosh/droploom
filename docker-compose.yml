@@ -1,0 +1,38 @@
+services:
+  artifact-host:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: droploom-artifact-host:latest
+    container_name: artifact-host
+    restart: unless-stopped
+    environment:
+      PORT: 3000
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-https://tools.example.com}
+      PUBLISH_TOKEN: ${PUBLISH_TOKEN:?PUBLISH_TOKEN must be set in .env}
+      DATA_DIR: /data/public
+      AD_SNIPPET_PATH: /data/ad-snippet.html
+      MAX_HTML_BYTES: ${MAX_HTML_BYTES:-5242880}
+    ports:
+      # Проброс нужен, если Nginx Proxy Manager не подключён к сети этого контейнера.
+      # Если NPM и artifact-host в одной Docker-сети, закомментируйте блок ports
+      # и раскомментируйте секции networks ниже.
+      - "3000:3000"
+    volumes:
+      - ./data:/data
+    # networks:
+    #   - npm
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/health').then((res) => process.exit(res.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+# networks:
+#   npm:
+#     external: true
