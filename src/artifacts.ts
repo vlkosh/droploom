@@ -8,6 +8,11 @@ export const SLUG_PATTERN = /^[a-z0-9-]{2,64}$/;
 export const SLUG_EXAMPLE = '/^[a-z0-9-]{2,64}$/';
 export const ADS_TXT_FILENAME = 'ads.txt';
 export const INDEX_FILENAME = 'index.html';
+/** Директория главной страницы. Не подходит под SLUG_PATTERN, поэтому не видна как артефакт. */
+export const HOME_DIRNAME = '.home';
+
+/** Содержимое файла артефакта: текст (UTF-8) или бинарные данные. */
+export type FileContent = string | Uint8Array;
 
 export type ArtifactSummary = {
   readonly slug: string;
@@ -17,21 +22,39 @@ export type ArtifactSummary = {
   readonly fileCount: number;
 };
 
-export type PublishArtifactInput = {
+export type WriteFilesInput = {
   readonly dataDir: string;
-  readonly slug: string;
-  readonly files: Readonly<Record<string, string>>;
+  /** Имя директории внутри dataDir: slug артефакта или HOME_DIRNAME. */
+  readonly dirName: string;
+  readonly files: Readonly<Record<string, FileContent>>;
   readonly maxBytes: number;
 };
 
-export type PublishArtifactResult = {
-  readonly slug: string;
+export type PublishedFiles = {
   readonly files: readonly string[];
   readonly sizeBytes: number;
   readonly updatedAt: string;
 };
 
+export type PublishArtifactInput = {
+  readonly dataDir: string;
+  readonly slug: string;
+  readonly files: Readonly<Record<string, FileContent>>;
+  readonly maxBytes: number;
+};
+
+export type PublishArtifactResult = PublishedFiles & {
+  readonly slug: string;
+};
+
 const errnoCode = (error: unknown): string | undefined => (error as NodeJS.ErrnoException | undefined)?.code;
+
+/** Приводит содержимое к Buffer без лишнего копирования бинарных данных. */
+const toBuffer = (content: FileContent): Buffer => {
+  if (typeof content === 'string') return Buffer.from(content, 'utf8');
+  if (Buffer.isBuffer(content)) return content;
+  return Buffer.from(content.buffer, content.byteOffset, content.byteLength);
+};
 
 export const isSlug = (value: string): boolean => SLUG_PATTERN.test(value);
 
@@ -80,25 +103,23 @@ const removeQuietly = async (target: string): Promise<void> => {
 };
 
 /**
- * Публикует артефакт: пишет файлы в staging-директорию, затем подменяет целевую папку.
+ * Пишет файлы в staging-директорию и подменяет целевую папку.
  * Старая версия сохраняется до успешной подмены и удаляется только после неё.
  */
-export const publishArtifact = async ({
+const writeArtifactDirectory = async ({
   dataDir,
-  slug,
+  dirName,
   files,
   maxBytes,
-}: PublishArtifactInput): Promise<PublishArtifactResult> => {
-  assertSlug(slug);
-
+}: WriteFilesInput): Promise<PublishedFiles> => {
   const rootDir = path.resolve(dataDir);
   await fs.mkdir(rootDir, { recursive: true });
 
-  const normalized = new Map<string, string>();
+  const normalized = new Map<string, Buffer>();
 
   for (const [rawPath, content] of Object.entries(files)) {
-    if (typeof content !== 'string') {
-      throw appError(400, `Content of "${rawPath}" must be a string`);
+    if (typeof content !== 'string' && !(content instanceof Uint8Array)) {
+      throw appError(400, `Content of "${rawPath}" must be a string or binary data`);
     }
 
     const relPath = normalizeRelativePath(rawPath);
@@ -107,7 +128,7 @@ export const publishArtifact = async ({
       throw appError(400, `Duplicate file path: ${relPath}`);
     }
 
-    normalized.set(relPath, content);
+    normalized.set(relPath, toBuffer(content));
   }
 
   if (!normalized.has(INDEX_FILENAME)) {
@@ -117,7 +138,7 @@ export const publishArtifact = async ({
   let totalBytes = 0;
 
   for (const [relPath, content] of normalized) {
-    const bytes = Buffer.byteLength(content, 'utf8');
+    const bytes = content.byteLength;
 
     if (bytes > maxBytes) {
       throw appError(413, `File "${relPath}" is too large: ${bytes} bytes > ${maxBytes}`);
@@ -130,9 +151,9 @@ export const publishArtifact = async ({
     throw appError(413, `Artifact is too large: ${totalBytes} bytes > ${maxBytes}`);
   }
 
-  const targetDir = resolveWithin(rootDir, slug);
-  const stagingDir = path.join(rootDir, `.staging-${slug}-${randomUUID()}`);
-  const backupDir = path.join(rootDir, `.backup-${slug}-${randomUUID()}`);
+  const targetDir = resolveWithin(rootDir, dirName);
+  const stagingDir = path.join(rootDir, `.staging-${dirName}-${randomUUID()}`);
+  const backupDir = path.join(rootDir, `.backup-${dirName}-${randomUUID()}`);
 
   await fs.mkdir(stagingDir, { recursive: true });
 
@@ -140,7 +161,7 @@ export const publishArtifact = async ({
     for (const [relPath, content] of normalized) {
       const destination = resolveWithin(stagingDir, relPath);
       await fs.mkdir(path.dirname(destination), { recursive: true });
-      await fs.writeFile(destination, content, 'utf8');
+      await fs.writeFile(destination, content);
     }
   } catch (error) {
     await removeQuietly(stagingDir);
@@ -176,12 +197,24 @@ export const publishArtifact = async ({
   const stats = await fs.stat(targetDir);
 
   return {
-    slug,
     files: [...normalized.keys()].sort(),
     sizeBytes: totalBytes,
     updatedAt: stats.mtime.toISOString(),
   };
 };
+
+/** Публикует артефакт по slug. */
+export const publishArtifact = async (input: PublishArtifactInput): Promise<PublishArtifactResult> => {
+  assertSlug(input.slug);
+  const published = await writeArtifactDirectory({ ...input, dirName: input.slug });
+
+  return { slug: input.slug, ...published };
+};
+
+/** Публикует главную страницу, отдаваемую в корне PUBLIC_BASE_URL. */
+export const publishHomeArtifact = async (
+  input: Omit<WriteFilesInput, 'dirName'>,
+): Promise<PublishedFiles> => writeArtifactDirectory({ ...input, dirName: HOME_DIRNAME });
 
 export const listArtifacts = async (dataDir: string, publicBaseUrl: string): Promise<ArtifactSummary[]> => {
   const rootDir = path.resolve(dataDir);

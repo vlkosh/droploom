@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { INDEX_FILENAME, isSlug, resolveWithin } from './artifacts.js';
+import { HOME_DIRNAME, INDEX_FILENAME, isSlug, resolveWithin } from './artifacts.js';
 
 const CONTENT_TYPES: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8',
@@ -59,25 +59,10 @@ export const decodeRequestPath = (rawPath: string): string | null => {
 };
 
 /**
- * Находит файл артефакта по URL-пути. Возвращает null для невалидного slug, path traversal
- * и отсутствующих файлов — наружу это всегда 404.
+ * Находит файл по URL-пути внутри baseDir. Возвращает null для path traversal и отсутствующих
+ * файлов — наружу это всегда 404.
  */
-export const resolveArtifactFile = async (
-  dataDir: string,
-  slug: string,
-  requestPath: string,
-): Promise<ResolvedArtifactFile | null> => {
-  if (!isSlug(slug)) return null;
-
-  const rootDir = path.resolve(dataDir);
-
-  let artifactDir: string;
-  try {
-    artifactDir = resolveWithin(rootDir, slug);
-  } catch {
-    return null;
-  }
-
+const resolveFileInDir = async (baseDir: string, requestPath: string): Promise<ResolvedArtifactFile | null> => {
   const decoded = decodeRequestPath(requestPath);
   if (decoded === null) return null;
 
@@ -86,7 +71,7 @@ export const resolveArtifactFile = async (
 
   let target: string;
   try {
-    target = resolveWithin(artifactDir, requested);
+    target = resolveWithin(baseDir, requested);
   } catch {
     return null;
   }
@@ -102,3 +87,27 @@ export const resolveArtifactFile = async (
 
   return stats.isFile() ? { filePath: target } : null;
 };
+
+/** Находит файл артефакта по slug и URL-пути. */
+export const resolveArtifactFile = async (
+  dataDir: string,
+  slug: string,
+  requestPath: string,
+): Promise<ResolvedArtifactFile | null> => {
+  if (!isSlug(slug)) return null;
+
+  let artifactDir: string;
+  try {
+    artifactDir = resolveWithin(path.resolve(dataDir), slug);
+  } catch {
+    return null;
+  }
+
+  return resolveFileInDir(artifactDir, requestPath);
+};
+
+/** Находит файл главной страницы, отдаваемой в корне PUBLIC_BASE_URL. */
+export const resolveHomeFile = async (
+  dataDir: string,
+  requestPath: string,
+): Promise<ResolvedArtifactFile | null> => resolveFileInDir(path.join(path.resolve(dataDir), HOME_DIRNAME), requestPath);

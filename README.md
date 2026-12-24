@@ -3,7 +3,9 @@
 Сервис публикации статических одностраничных HTML-артефактов. Аналог artifact-site, но без sandboxed iframe и жёсткого CSP: страницы отдаются как есть, поэтому корректно работают cookies и `localStorage`.
 
 - Node.js 22+, TypeScript, Fastify 5, zod.
-- Хранение — обычная файловая система (`/data/public/<slug>/`).
+- Хранение — обычная файловая система (`/data/public/<slug>/`, главная страница — `/data/public/.home/`).
+- Главная страница отдаётся в корне `PUBLIC_BASE_URL` и загружается через API (`POST /api/home`).
+- Бинарные файлы (картинки, шрифты и т.п.) загружаются через `multipart/form-data`, несколько файлов за один запрос.
 - Атомарная публикация: staging-директория + `rename`, старая версия удаляется только после успешной подмены.
 - Автоматическая инъекция рекламного сниппета в каждую `.html`-страницу перед `</body>`.
 - Встроенный MCP-адаптер (stdio) для Cursor / Claude / других агентов.
@@ -13,10 +15,11 @@
 
 | Блок | Где | Что есть |
 | --- | --- | --- |
-| HTTP-сервер | `src/server.ts` | Fastify 5, `trustProxy`; публичные `GET /health`, `GET /ads.txt`, `GET /:slug` (301), `GET /:slug/*`; защищённые `POST /api/publish`, `GET /api/artifacts`, `DELETE /api/artifacts/:slug`, `PUT /api/ad-snippet`, `PUT /api/ads-txt`. Авторизация — Bearer + `timingSafeEqual` по SHA-256, ошибки в формате `{ ok: false, error }` |
-| Конфиг | `src/config.ts` | zod-валидация env (`HOST`, `PORT`, `PUBLIC_BASE_URL`, `PUBLISH_TOKEN`, `DATA_DIR`, `AD_SNIPPET_PATH`, `MAX_HTML_BYTES`); лимит тела запроса с запасом под JSON-экранирование |
-| Публикация | `src/artifacts.ts` | `slug` `/^[a-z0-9-]{2,64}$/`, нормализация путей (запрет `..`, абсолютных путей, null-байтов, дублей), обязательный `index.html`, лимит `MAX_HTML_BYTES` (413), атомарная подмена через staging- и backup-директории + `rename`, полная замена старой версии, список с размером/датой/числом файлов, удаление |
-| Отдача статики | `src/static.ts` | MIME-таблица (26 типов), `Cache-Control` 60 с для HTML и 86400 с для статики, `index.html` для каталогов, защита от path traversal (включая URL-encoded), любая ошибка резолва — 404 |
+| HTTP-сервер | `src/server.ts` | Fastify 5, `trustProxy`; публичные `GET /health`, `GET /ads.txt`, `GET /` (главная страница), `GET /:slug` (301), `GET /:slug/*`, `GET /api/artifacts`; защищённые `POST /api/publish`, `POST /api/home`, `DELETE /api/artifacts/:slug`, `PUT /api/ad-snippet`, `PUT /api/ads-txt`, `POST /mcp`. Авторизация — Bearer + `timingSafeEqual` по SHA-256, ошибки в формате `{ ok: false, error }` |
+| Конфиг | `src/config.ts` | zod-валидация env (`HOST`, `PORT`, `PUBLIC_BASE_URL`, `PUBLISH_TOKEN`, `DATA_DIR`, `AD_SNIPPET_PATH`, `MAX_HTML_BYTES`); лимит тела JSON-запроса с запасом под экранирование; лимиты multipart — `MAX_HTML_BYTES` на файл и поле, до 500 файлов в запросе |
+| Публикация | `src/artifacts.ts` | `slug` `/^[a-z0-9-]{2,64}$/`, нормализация путей (запрет `..`, абсолютных путей, null-байтов, дублей), обязательный `index.html`, лимит `MAX_HTML_BYTES` (413), атомарная подмена через staging- и backup-директории + `rename`, полная замена старой версии, список с размером/датой/числом файлов, удаление. Файлы пишутся как байты: текст в UTF-8 и любые бинарные данные (картинки, шрифты и т.п.). Главная страница хранится в `${DATA_DIR}/.home` тем же способом |
+| Загрузка файлов | `src/multipart.ts` | `multipart/form-data`: текстовые части `slug`/`title`/`html`, файловые — любые бинарные, сколько угодно в одном запросе (до 500 файлов, `MAX_HTML_BYTES` на файл и на артефакт). Путь файла — имя части (`assets/logo.png=@logo.png`), для частей `file`/`files` — `filename`, часть `html` становится `index.html` |
+| Отдача статики | `src/static.ts` | MIME-таблица (26 типов), `Cache-Control` 60 с для HTML и 86400 с для статики, `index.html` для каталогов, защита от path traversal (включая URL-encoded), любая ошибка резолва — 404. Файлы главной страницы отдаются в корне `PUBLIC_BASE_URL` (приоритет у артефактов `/:slug/`) |
 | Реклама | `src/html.ts`, `src/artifacts.ts` | Сниппет из `AD_SNIPPET_PATH` подмешивается перед последним `</body>` (или в конец документа, если тега нет); читается на каждый запрос, поэтому меняется без рестарта; пустой/отсутствующий файл — инъекции нет; `Content-Length` пересчитывается по итоговому UTF-8 буферу; `title` добавляется в `<head>`, если `<title>` в документе нет |
 | Файловые операции | `src/fs-utils.ts` | Атомарная запись (tmp + `rename`), обход директории со статистикой, `null` вместо ENOENT |
 | MCP | `mcp/index.ts` | stdio-адаптер на `@modelcontextprotocol/sdk`: `publish_artifact`, `list_artifacts`, `delete_artifact`; проксирует в `PUBLIC_BASE_URL/api/*` с Bearer-токеном |
@@ -43,10 +46,10 @@ curl http://localhost:3000/health
 | `PORT` | `3000` | Порт HTTP-сервера внутри контейнера |
 | `HOST` | `0.0.0.0` | Интерфейс, на котором слушает сервер |
 | `PUBLIC_BASE_URL` | `http://localhost:3000` | Публичный базовый URL, возвращается агенту после публикации |
-| `PUBLISH_TOKEN` | — (обязательная) | Bearer-токен для всех `/api/*` и для MCP-адаптера |
-| `DATA_DIR` | `/data/public` | Директория артефактов и `ads.txt` |
+| `PUBLISH_TOKEN` | — (обязательная) | Bearer-токен для защищённых `/api/*`, `/mcp` и MCP-адаптера |
+| `DATA_DIR` | `/data/public` | Директория артефактов, `ads.txt` и главной страницы (`.home`) |
 | `AD_SNIPPET_PATH` | `/data/ad-snippet.html` | Файл с рекламным HTML/JS, подмешиваемый в страницы |
-| `MAX_HTML_BYTES` | `5242880` (5 МБ) | Максимальный суммарный размер артефакта |
+| `MAX_HTML_BYTES` | `5242880` (5 МБ) | Максимальный суммарный размер артефакта и каждого его файла, включая бинарные из multipart |
 
 ## HTTP-эндпоинты
 
@@ -56,12 +59,16 @@ curl http://localhost:3000/health
 | --- | --- | --- |
 | `GET` | `/health` | `200 { "ok": true }` |
 | `GET` | `/ads.txt` | `${DATA_DIR}/ads.txt` с `Content-Type: text/plain; charset=utf-8`; если файла нет — `404` |
+| `GET` | `/` | Главная страница из `${DATA_DIR}/.home/index.html`; пока не загружена — `404` |
+| `GET` | `/<путь>` | Файлы главной страницы (например, `/assets/logo.png`), если по этому пути нет файла артефакта |
 | `GET` | `/:slug` | `301` на `/:slug/` (query-строка сохраняется) |
 | `GET` | `/:slug/`, `/:slug/*` | Файлы из `${DATA_DIR}/${slug}/`; для пустого пути и путей с `/` в конце отдаётся `index.html` |
+| `GET` | `/api/artifacts` | Список всех загруженных артефактов — **без токена**: `{ ok: true, artifacts: [{ slug, url, updatedAt, sizeBytes, fileCount }] }` |
 
 Правила отдачи статики:
 
 - В любой `.html`/`.htm` перед закрывающим `</body>` подмешивается содержимое `AD_SNIPPET_PATH` (если `</body>` нет — в конец документа). Сниппет читается с диска на каждый запрос, поэтому меняется без перезапуска контейнера. Пустой файл или отсутствие файла — инъекции нет. `Content-Length` считается по итоговому UTF-8 буферу.
+- Главная страница живёт в `${DATA_DIR}/.home/`: её `index.html` отдаётся по `/`, остальные файлы — по своему пути от корня. Артефакты имеют приоритет: `/demo-app/...` ищется сначала в `${DATA_DIR}/demo-app/`, и только если там ничего нет — в `.home`.
 - `Cache-Control`: HTML — `public, max-age=60`, статика — `public, max-age=86400`.
 - Никаких `X-Frame-Options`, `X-XSS-Protection` и `Content-Security-Policy` сервис не добавляет.
 - Защита от path traversal: `slug` проверяется по `/^[a-z0-9-]{2,64}$/`, путь файла резолвится через `path.resolve` с проверкой префикса директории, `..`, абсолютные пути и null-байты отбрасываются. Любая попытка выйти за пределы артефакта — `404`.
@@ -70,8 +77,8 @@ curl http://localhost:3000/health
 
 | Метод | Путь | Тело | Ответ |
 | --- | --- | --- | --- |
-| `POST` | `/api/publish` | `{ slug, html?, files?, title? }` | `{ ok: true, slug, url, files }` |
-| `GET` | `/api/artifacts` | — | `{ ok: true, artifacts: [{ slug, url, updatedAt, sizeBytes, fileCount }] }` |
+| `POST` | `/api/publish` | JSON `{ slug, html?, files?, title? }` или `multipart/form-data` | `{ ok: true, slug, url, files }` |
+| `POST` | `/api/home` | JSON `{ html?, files?, title? }` или `multipart/form-data` | `{ ok: true, url, files, sizeBytes }` |
 | `DELETE` | `/api/artifacts/:slug` | — | `{ ok: true, slug, deleted: true }` |
 | `PUT` | `/api/ad-snippet` | `{ html }` | `{ ok: true, bytes, active }` |
 | `PUT` | `/api/ads-txt` | `{ content }` | `{ ok: true, bytes }` |
@@ -85,6 +92,25 @@ curl http://localhost:3000/health
 - `title` — если в `index.html` нет `<title>`, тег добавляется в `<head>` (или после `<!doctype>`, или в начало документа).
 - Лимит: суммарный размер файлов и размер каждого файла ≤ `MAX_HTML_BYTES`; превышение — `413`.
 - Публикация с тем же `slug` полностью заменяет старую версию артефакта (старые файлы, которых нет в новой версии, удаляются).
+
+#### Бинарные файлы: `multipart/form-data`
+
+JSON-тело принимает только строки, поэтому картинки, шрифты, архивы и любые другие бинарные файлы загружаются тем же `POST /api/publish` (и `POST /api/home`) с `Content-Type: multipart/form-data`: за один запрос можно передать сколько угодно файлов (лимит — 500 частей).
+
+| Часть запроса | Что это |
+| --- | --- |
+| текстовые части `slug`, `title`, `html` | то же самое, что одноимённые поля JSON-тела |
+| любая часть с файлом | файл артефакта; **путь берётся из имени части**: `-F "assets/logo.png=@logo.png"` → `${slug}/assets/logo.png` |
+| часть с именем `file` или `files` | путь берётся из `filename` части: `-F "files=@logo.png"` → `logo.png` |
+| часть с именем `html` | становится `index.html`, если он не передан отдельно |
+
+Содержимое файлов пишется байт-в-байт (без перекодировки), так что `png`/`woff2`/`pdf` и т.п. отдаются с корректным `Content-Type` из MIME-таблицы `src/static.ts`. Ограничения те же, что и для JSON: `index.html` обязателен, размер файла и суммарный размер ≤ `MAX_HTML_BYTES`, `..`/абсолютные пути/дубли путей — `400`, превышение размера — `413`.
+
+Детали `POST /api/home`:
+
+- Заменяет главную страницу целиком (как `publish` — артефакт), `slug` не нужен: страница всегда доступна в корне `PUBLIC_BASE_URL`.
+- Принимает те же поля, что и `publish` (`html`, `files`, `title`) в JSON или multipart, включая бинарные файлы (логотип, favicon и т.п.).
+- В списке `GET /api/artifacts` главная страница не появляется: `artifacts` — только `/:slug/`-страницы.
 
 Ошибки возвращаются в виде `{ "ok": false, "error": "..." }` с соответствующим статусом (`400`, `401`, `404`, `413`).
 
@@ -316,15 +342,39 @@ curl -X POST "$PUBLIC_BASE_URL/api/publish" \
 }
 JSON
 
-# 3. Список опубликованного
-curl -H "Authorization: Bearer $PUBLISH_TOKEN" "$PUBLIC_BASE_URL/api/artifacts" | jq
+# 3. Список опубликованного — без токена
+curl "$PUBLIC_BASE_URL/api/artifacts" | jq
 
 # 4. Удалить артефакт
 curl -X DELETE -H "Authorization: Bearer $PUBLISH_TOKEN" "$PUBLIC_BASE_URL/api/artifacts/demo-page"
 
 # 5. Проверить отдачу (без авторизации)
 curl -i "$PUBLIC_BASE_URL/demo-app/"
+
+# 6. Опубликовать артефакт с бинарными файлами (multipart, несколько файлов за раз)
+curl -X POST "$PUBLIC_BASE_URL/api/publish" \
+  -H "Authorization: Bearer $PUBLISH_TOKEN" \
+  -F "slug=demo-gallery" \
+  -F "title=Галерея" \
+  -F "index.html=@page.html" \
+  -F "assets/logo.png=@logo.png" \
+  -F "assets/photo-1.jpg=@photo-1.jpg" \
+  -F "files=@app.js"
+
+# 7. Загрузить главную страницу (доступна в корне PUBLIC_BASE_URL)
+curl -X POST "$PUBLIC_BASE_URL/api/home" \
+  -H "Authorization: Bearer $PUBLISH_TOKEN" \
+  -F "title=droploom" \
+  -F "index.html=@home.html" \
+  -F "assets/logo.png=@logo.png"
+
+# 8. Главная страница и её ассеты — без авторизации
+curl -i "$PUBLIC_BASE_URL/"
+curl -I "$PUBLIC_BASE_URL/assets/logo.png"
 ```
+
+В multipart-запросе текстовые поля те же, что и в JSON (`slug`, `title`, `html`), а путь файла берётся из имени части: `-F "assets/logo.png=@logo.png"`. Для частей с именем `file`/`files` путь берётся из `filename` (именно такой вариант использует `FormData` в браузерах и Node), а часть с именем `html` становится `index.html`, если он не передан отдельно. В `curl` в Windows пути с папками указывайте именно в имени части: `-F "assets/logo.png=@logo.png"`.
+
 
 Ответ на публикацию:
 
@@ -361,7 +411,8 @@ droploom публикует статические HTML-артефакты и о
 - slug — только строчные латинские буквы, цифры и дефис, 2–64 символа (например, "sales-report-2026"); повторная публикация с тем же slug полностью заменяет предыдущую версию;
 - передавай либо html целиком (одиночная страница), либо files — карту относительных путей { "index.html": "...", "app.js": "...", "styles/main.css": "..." }, где index.html обязателен;
 - внешние ресурсы (CDN-скрипты, шрифты, картинки по URL) работают: жёсткого CSP и sandbox-iframe нет; рекламный сниппет сервер подмешивает сам перед </body>, вставлять его в html не нужно;
-- лимит — MAX_HTML_BYTES (по умолчанию 5 МБ) на артефакт; файлы только текстовые (html, css, js, json, svg, txt);
+- лимит — MAX_HTML_BYTES (по умолчанию 5 МБ) на артефакт; через MCP передаются только текстовые файлы (html, css, js, json, svg, txt), бинарные (картинки, шрифты и т.п.) загружаются в HTTP API через multipart/form-data;
+- главная страница сервиса отдаётся в корне PUBLIC_BASE_URL, её файлы — по /<путь> (например, /assets/logo.png); публикуется запросом POST /api/home (JSON или multipart), в MCP-инструменты не входит; список артефактов доступен без токена: GET /api/artifacts;
 - опубликованная страница доступна без авторизации по полю url из ответа.
 ```
 
@@ -475,6 +526,7 @@ $env:PUBLISH_TOKEN="dev-token"; $env:DATA_DIR="$PWD\data\public"; $env:AD_SNIPPE
     ├── index.ts           # точка входа: конфиг, listen, graceful shutdown
     ├── server.ts          # Fastify: публичные маршруты, /api/*, /mcp, авторизация, ошибки
     ├── api.ts             # схемы запросов и операции /api/* (общие для HTTP и MCP)
+    ├── multipart.ts       # разбор multipart/form-data: текстовые поля и бинарные файлы
     ├── mcp-http.ts        # MCP поверх Streamable HTTP: POST /mcp (stateless)
     ├── mcp-tools.ts       # instructions + регистрация publish_artifact / list_artifacts / delete_artifact
     ├── config.ts          # переменные окружения + валидация zod
@@ -489,4 +541,5 @@ $env:PUBLISH_TOKEN="dev-token"; $env:DATA_DIR="$PWD\data\public"; $env:AD_SNIPPE
 
 - Сервис не изолирует артефакты друг от друга: они отдаются с того же origin, что и сайт. Публикуйте только собственный или доверенный контент — HTML-артефакт может читать cookies и `localStorage` домена `tools.example.com`.
 - `PUBLISH_TOKEN` обязателен, сравнение выполняется за постоянное время (SHA-256 + `timingSafeEqual`).
+- Без токена доступны только `GET /api/artifacts` (список артефактов — те же данные, что и так открыты на `/:slug/`) и публичные страницы; всё остальное в `/api/*` и `/mcp` требует Bearer-токен.
 - Отдаваемые файлы нельзя выйти за пределы `${DATA_DIR}/<slug>/`: путь нормализуется и проверяется по префиксу директории.

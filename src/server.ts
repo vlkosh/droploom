@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs/promises';
+import multipart from '@fastify/multipart';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import {
   adSnippetBodySchema,
@@ -9,17 +10,31 @@ import {
   listArtifactsPayload,
   parseWith,
   publishFromBody,
+  publishFromParts,
+  publishHomeFromBody,
+  publishHomeFromParts,
 } from './api.js';
 import { isSlug, readAdSnippet, readAdsTxt, writeAdSnippet, writeAdsTxt } from './artifacts.js';
 import type { ServerConfig } from './config.js';
 import { isAppError } from './errors.js';
 import { applyAdSnippet } from './html.js';
 import { handleMcpRequest } from './mcp-http.js';
-import { cacheControlFor, contentTypeFor, isHtmlFile, resolveArtifactFile } from './static.js';
+import { readMultipart } from './multipart.js';
+import {
+  cacheControlFor,
+  contentTypeFor,
+  isHtmlFile,
+  resolveArtifactFile,
+  resolveHomeFile,
+} from './static.js';
 
 export type BuildServerOptions = {
   readonly logger?: boolean;
 };
+
+/** Лимиты multipart сверх размера файла: число файлов, полей и частей в одном запросе. */
+const MULTIPART_MAX_FILES = 500;
+const MULTIPART_MAX_FIELDS = 8;
 
 const safeTokenEquals = (provided: string, expected: string): boolean => {
   const left = createHash('sha256').update(provided).digest();
@@ -65,6 +80,18 @@ export const buildServer = (config: ServerConfig, options: BuildServerOptions = 
     bodyLimit: config.bodyLimitBytes,
   });
 
+  // Плагин разбирает multipart/form-data: текстовые части — поля, файловые — поток с байтами.
+  // Лимит на файл и на поле равен лимиту артефакта; суммарный размер проверяется при публикации.
+  app.register(multipart, {
+    limits: {
+      fileSize: config.maxHtmlBytes,
+      fieldSize: config.maxHtmlBytes,
+      fields: MULTIPART_MAX_FIELDS,
+      files: MULTIPART_MAX_FILES,
+      parts: MULTIPART_MAX_FILES + MULTIPART_MAX_FIELDS,
+    },
+  });
+
   app.get('/health', async () => ({ ok: true }));
 
   app.get('/ads.txt', async (_request, reply) => {
@@ -79,79 +106,116 @@ export const buildServer = (config: ServerConfig, options: BuildServerOptions = 
       .send(content);
   });
 
-  app.get<{ Params: { slug: string } }>('/:slug', async (request, reply) => {
-    const { slug } = request.params;
-
-    if (!isSlug(slug)) return sendNotFound(reply);
-
-    const rawUrl = request.raw.url ?? `/${slug}`;
-    const queryIndex = rawUrl.indexOf('?');
-    const query = queryIndex === -1 ? '' : rawUrl.slice(queryIndex);
-
-    return reply.redirect(`/${slug}/${query}`, 301);
-  });
-
-  const serveArtifact = async (
-    request: FastifyRequest<{ Params: { slug: string; '*': string } }>,
-    reply: FastifyReply,
-  ): Promise<FastifyReply> => {
-    const resolved = await resolveArtifactFile(config.dataDir, request.params.slug, request.params['*']);
-
-    if (!resolved) return sendNotFound(reply);
-
-    const fileBuffer = await fs.readFile(resolved.filePath);
+  const sendArtifactFile = async (filePath: string, reply: FastifyReply): Promise<FastifyReply> => {
+    const fileBuffer = await fs.readFile(filePath);
     let payload = fileBuffer;
 
-    if (isHtmlFile(resolved.filePath)) {
+    if (isHtmlFile(filePath)) {
       const snippet = await readAdSnippet(config.adSnippetPath);
       payload = Buffer.from(applyAdSnippet(fileBuffer.toString('utf8'), snippet), 'utf8');
     }
 
     reply
       .code(200)
-      .type(contentTypeFor(resolved.filePath))
-      .header('cache-control', cacheControlFor(resolved.filePath))
+      .type(contentTypeFor(filePath))
+      .header('cache-control', cacheControlFor(filePath))
       .header('content-length', payload.byteLength);
 
     return reply.send(payload);
   };
 
-  app.get<{ Params: { slug: string; '*': string } }>('/:slug/*', serveArtifact);
+  /** Главная страница сервиса: файлы из ${DATA_DIR}/.home отдаются в корне PUBLIC_BASE_URL. */
+  app.get('/', async (_request, reply) => {
+    const resolved = await resolveHomeFile(config.dataDir, '');
+
+    return resolved ? sendArtifactFile(resolved.filePath, reply) : sendNotFound(reply, 'Home page is not published');
+  });
+
+  app.get<{ Params: { slug: string } }>('/:slug', async (request, reply) => {
+    const { slug } = request.params;
+
+    if (isSlug(slug)) {
+      const rawUrl = request.raw.url ?? `/${slug}`;
+      const queryIndex = rawUrl.indexOf('?');
+      const query = queryIndex === -1 ? '' : rawUrl.slice(queryIndex);
+
+      return reply.redirect(`/${slug}/${query}`, 301);
+    }
+
+    // Не slug — значит файл главной страницы в корне, например /favicon.ico.
+    const resolved = await resolveHomeFile(config.dataDir, slug);
+
+    return resolved ? sendArtifactFile(resolved.filePath, reply) : sendNotFound(reply);
+  });
+
+  app.get<{ Params: { slug: string; '*': string } }>('/:slug/*', async (request, reply) => {
+    const { slug } = request.params;
+    const rest = request.params['*'];
+
+    const resolved =
+      (await resolveArtifactFile(config.dataDir, slug, rest)) ??
+      // Файлы главной страницы лежат в корне: ищем их, если в артефакте slug ничего нет.
+      (isSlug(slug) ? await resolveHomeFile(config.dataDir, `${slug}/${rest}`) : null);
+
+    return resolved ? sendArtifactFile(resolved.filePath, reply) : sendNotFound(reply);
+  });
+
+  /** Публикация из JSON-тела (text/plain-файлы) или multipart (файлы любого типа, в том числе бинарные). */
+  const publishArtifactRequest = async (request: FastifyRequest) => {
+    if (!request.isMultipart()) return publishFromBody(config, request.body);
+
+    const { meta, files } = await readMultipart(request, config.maxHtmlBytes);
+
+    return publishFromParts(config, meta, files);
+  };
+
+  const publishHomeRequest = async (request: FastifyRequest) => {
+    if (!request.isMultipart()) return publishHomeFromBody(config, request.body);
+
+    const { meta, files } = await readMultipart(request, config.maxHtmlBytes);
+
+    return publishHomeFromParts(config, meta, files);
+  };
 
   app.register(
     async (api) => {
-      api.addHook('onRequest', async (request, reply) => {
-        if (!isAuthorized(request.headers.authorization, config.publishToken)) {
-          return unauthorized(reply);
-        }
-      });
-
-      api.post('/publish', async (request, reply) =>
-        reply.code(200).send(await publishFromBody(config, request.body)),
-      );
-
+      // Список артефактов публичный: он описывает и так общедоступные страницы /:slug/.
       api.get('/artifacts', async () => listArtifactsPayload(config));
 
-      api.delete<{ Params: { slug: string } }>('/artifacts/:slug', async (request) =>
-        deleteArtifactBySlug(config, request.params.slug),
-      );
+      api.register(async (secured) => {
+        secured.addHook('onRequest', async (request, reply) => {
+          if (!isAuthorized(request.headers.authorization, config.publishToken)) {
+            return unauthorized(reply);
+          }
+        });
 
-      api.put('/ad-snippet', async (request) => {
-        const body = parseWith(adSnippetBodySchema, request.body);
-        const bytes = assertByteLimit(body.html, config.maxHtmlBytes, 'Ad snippet');
+        secured.post('/publish', async (request, reply) =>
+          reply.code(200).send(await publishArtifactRequest(request)),
+        );
 
-        await writeAdSnippet(config.adSnippetPath, body.html);
+        secured.post('/home', async (request, reply) => reply.code(200).send(await publishHomeRequest(request)));
 
-        return { ok: true, bytes, active: body.html.trim() !== '' };
-      });
+        secured.delete<{ Params: { slug: string } }>('/artifacts/:slug', async (request) =>
+          deleteArtifactBySlug(config, request.params.slug),
+        );
 
-      api.put('/ads-txt', async (request) => {
-        const body = parseWith(adsTxtBodySchema, request.body);
-        const bytes = assertByteLimit(body.content, config.maxHtmlBytes, 'ads.txt');
+        secured.put('/ad-snippet', async (request) => {
+          const body = parseWith(adSnippetBodySchema, request.body);
+          const bytes = assertByteLimit(body.html, config.maxHtmlBytes, 'Ad snippet');
 
-        await writeAdsTxt(config.dataDir, body.content);
+          await writeAdSnippet(config.adSnippetPath, body.html);
 
-        return { ok: true, bytes };
+          return { ok: true, bytes, active: body.html.trim() !== '' };
+        });
+
+        secured.put('/ads-txt', async (request) => {
+          const body = parseWith(adsTxtBodySchema, request.body);
+          const bytes = assertByteLimit(body.content, config.maxHtmlBytes, 'ads.txt');
+
+          await writeAdsTxt(config.dataDir, body.content);
+
+          return { ok: true, bytes };
+        });
       });
     },
     { prefix: '/api' },

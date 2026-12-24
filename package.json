@@ -20,6 +20,7 @@
     "dev": "tsc -p tsconfig.json --watch --preserveWatchOutput"
   },
   "dependencies": {
+    "@fastify/multipart": "10.1.10",
     "@modelcontextprotocol/sdk": "^1.20.0",
     "fastify": "^5.6.0",
     "zod": "^4.1.0"
