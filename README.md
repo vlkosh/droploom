@@ -1,6 +1,6 @@
 # droploom
 
-Сервис публикации статических одностраничных HTML-артефактов. Аналог artifact-site, но без sandboxed iframe и жёсткого CSP: страницы отдаются как есть, поэтому корректно работают рекламные скрипты, cookies и `localStorage`.
+Сервис публикации статических одностраничных HTML-артефактов. Аналог artifact-site, но без sandboxed iframe и жёсткого CSP: страницы отдаются как есть, поэтому корректно работают cookies и `localStorage`.
 
 - Node.js 22+, TypeScript, Fastify 5, zod.
 - Хранение — обычная файловая система (`/data/public/<slug>/`).
@@ -8,10 +8,6 @@
 - Автоматическая инъекция рекламного сниппета в каждую `.html`-страницу перед `</body>`.
 - Встроенный MCP-адаптер (stdio) для Cursor / Claude / других агентов.
 - Один контейнер за Nginx Proxy Manager.
-
-## Что уже сделано
-
-Сервис реализован по ТЗ целиком и проверен локально (сборка + smoke-прогон). Ниже — фактическое состояние репозитория.
 
 ### Реализовано
 
@@ -26,22 +22,6 @@
 | MCP | `mcp/index.ts` | stdio-адаптер на `@modelcontextprotocol/sdk`: `publish_artifact`, `list_artifacts`, `delete_artifact`; проксирует в `PUBLIC_BASE_URL/api/*` с Bearer-токеном |
 | Docker | `Dockerfile`, `docker-compose.yml` | Multi-stage (deps → prod-deps → build → `node:22-alpine`), запуск от `node`, `healthcheck` на `/health`, `restart: unless-stopped`, `./data:/data`, закомментированный вариант подключения к сети NPM |
 | Документация | `README.md`, `.env.example` | Этот файл + пример всех переменных окружения |
-
-### Проверено локально
-
-- `pnpm run build` (`tsc -p tsconfig.json`) проходит без ошибок, собираются `dist/src/*.js` и `dist/mcp/index.js`.
-- `docker build -t droploom-artifact-host:latest .` собирается без ошибок (образ `285 MB`, все стадии multi-stage проходят); контейнер из него запускался: `/health` → `{"ok":true}`, `POST /api/publish` с токеном → `200` + `url`, без токена → `401`, страница отдаётся с внедрённым `<title>` и кириллицей в UTF-8, в логах Fastify слушает `0.0.0.0:3000`. Проверено локально на Docker Desktop (Windows), на Umbrel не запускалось.
-- Проверка HTTP MCP-эндпоинта `.tmp/mcp-http-check.mjs`: **19/19** — `initialize` с `instructions` и `serverInfo`, JSON-ответ, `tools/list`, `publish/list/delete` через `POST /mcp`, 401 без токена и с неверным, 405 на `GET`/`DELETE`, отдача опубликованной страницы, 301 на `/:slug` не перекрыт маршрутом `/mcp`.
-- Smoke-прогон `.tmp/smoke.mjs` (поднимает `dist/src/index.js` и `dist/mcp/index.js` на временной `DATA_DIR`): **54/54 проверок пройдено** — `/health`, 401 без токена и с неверным токеном, валидация slug/тела/`../`, редирект 301, UTF-8 и `Content-Length`, `Cache-Control`, отсутствие `X-Frame-Options` и `Content-Security-Policy`, вложенные файлы, 404 на отсутствующие и traversal-пути, инъекция сниппета (в том числе без `</body>` и при пустом сниппете), `ads.txt`, список и удаление артефактов, повторная публикация с заменой, HEAD, MCP initialize / tools-list / все три инструмента.
-
-### Что осталось / чего нет
-
-- Репозиторий не закоммичен: `git log` пуст, все файлы в статусе untracked.
-- Smoke-тест лежит в `.tmp/smoke.mjs` и не подключён к `package.json`; постоянных автотестов (`pnpm test`) и CI нет.
-- `docker compose up -d --build` как таковой не запускался (образ и контейнер проверены по отдельности: `docker build` + `docker run`), а стек в Portainer / Nginx Proxy Manager на Umbrel ещё не разворачивался.
-- Нет линтера/форматтера (ESLint/Prettier).
-- API принимает только строковые `files`: бинарные файлы (картинки и т.п.) загрузить нельзя — это соответствует ТЗ.
-- Два файла `Pasted_Text_*.txt` (текст ТЗ) лежат в корне и не перечислены в `.gitignore` (`.dockerignore` их исключает).
 
 ## Быстрый старт
 
